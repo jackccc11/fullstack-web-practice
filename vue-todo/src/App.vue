@@ -1,50 +1,109 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import axios from 'axios'
+import { computed, onMounted, ref, watch } from 'vue'
 
+const apiUrl = import.meta.env.VITE_TODO_API_URL?.trim() || ''
+const usingApi = Boolean(apiUrl)
+const api = usingApi ? axios.create({ baseURL: apiUrl, timeout: 5000 }) : null
 const storageKey = 'vue-todo:tasks'
 
-function loadTodos() {
+function loadLocalTodos() {
   try {
-    const saved = localStorage.getItem(storageKey)
-    if (saved === null) return []
+    const saved = JSON.parse(localStorage.getItem(storageKey))
+    if (!Array.isArray(saved)) return []
 
-    const tasks = JSON.parse(saved)
-    if (Array.isArray(tasks) && tasks.every((todo) =>
-      todo && Number.isSafeInteger(todo.id) &&
-      typeof todo.title === 'string' && typeof todo.done === 'boolean',
-    )) {
-      return tasks
-    }
+    // 兼容早期存到浏览器中的 title 和 done。
+    return saved.flatMap((todo) => {
+      if (!todo || !Number.isSafeInteger(todo.id)) return []
+      const value = todo.value ?? todo.title
+      const isCompleted = todo.isCompleted ?? todo.done
+      if (typeof value !== 'string' || typeof isCompleted !== 'boolean') return []
+      return [{ id: todo.id, value, isCompleted }]
+    })
   } catch {
-    // 存储不可用或数据损坏时，仍然可以在当前页面使用待办列表。
+    // 本地存储不可用时，使用空列表。
   }
   return []
 }
 
 const newTodo = ref('')
-const todos = ref(loadTodos())
+const todos = ref(usingApi ? [] : loadLocalTodos())
+const busy = ref(false)
+const errorMessage = ref('')
 let nextId = todos.value.reduce((max, todo) => Math.max(max, todo.id), 0) + 1
+const remaining = computed(() => todos.value.filter((todo) => !todo.isCompleted).length)
 
-// 深度监听也能捕获单条待办的 done 变化。
-watch(todos, (tasks) => {
+if (!usingApi) {
+  watch(todos, (tasks) => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(tasks))
+    } catch {
+      // 浏览器不允许写入时，仍可在当前页面使用。
+    }
+  }, { deep: true, flush: 'sync' })
+}
+
+async function getList() {
+  const { data } = await api.get('/get_list')
+  todos.value = data.list
+}
+
+async function runRequest(operation) {
+  if (busy.value) return
+  busy.value = true
+  errorMessage.value = ''
   try {
-    localStorage.setItem(storageKey, JSON.stringify(tasks))
-  } catch {
-    // 浏览器禁止存储或空间不足时，保留页面里的操作。
+    await operation()
+  } catch (error) {
+    errorMessage.value = error.response?.data?.message ||
+      '请求失败，请检查待办后端是否已启动。'
+  } finally {
+    busy.value = false
   }
-}, { deep: true, flush: 'sync' })
-const remaining = computed(() => todos.value.filter((todo) => !todo.done).length)
+}
+
+onMounted(() => {
+  if (usingApi) runRequest(getList)
+})
 
 function addTodo() {
-  const title = newTodo.value.trim()
-  if (!title) return
+  const value = newTodo.value.trim()
+  if (!value) return
+  if (!usingApi) {
+    todos.value.push({ id: nextId++, value, isCompleted: false })
+    newTodo.value = ''
+    return
+  }
+  return runRequest(async () => {
+    await api.post('/add_todo', { value, isCompleted: false })
+    if (newTodo.value.trim() === value) newTodo.value = ''
+    await getList()
+  })
+}
 
-  todos.value.push({ id: nextId++, title, done: false })
-  newTodo.value = ''
+function updateTodo(todo, event) {
+  const isCompleted = event.target.checked
+  if (!usingApi) {
+    todo.isCompleted = isCompleted
+    return
+  }
+  // 等服务端确认后再更新界面，失败时保留原状态。
+  event.target.checked = todo.isCompleted
+  return runRequest(async () => {
+    await api.post('/update_todo', { id: todo.id, isCompleted })
+    await getList()
+  })
 }
 
 function removeTodo(id) {
-  todos.value = todos.value.filter((todo) => todo.id !== id)
+  if (!usingApi) {
+    todos.value = todos.value.filter((todo) => todo.id !== id)
+    return
+  }
+  return runRequest(async () => {
+    await api.post('/del_todo', { id })
+    await getList()
+  })
 }
 </script>
 
@@ -63,29 +122,30 @@ function removeTodo(id) {
         aria-label="新待办"
         placeholder="输入一项新待办"
       >
-      <button class="add-button" type="submit">添加</button>
+      <button class="add-button" type="submit" :disabled="busy">添加</button>
     </form>
 
+    <p v-if="errorMessage" role="alert">{{ errorMessage }}</p>
     <ul v-if="todos.length" class="todo-list" aria-label="待办列表">
       <li
         v-for="todo in todos"
         :key="todo.id"
         class="todo-item"
-        :class="{ 'is-complete': todo.done }"
+        :class="{ 'is-complete': todo.isCompleted }"
       >
         <div class="todo-label">
-          <input v-model="todo.done" type="checkbox" :aria-label="todo.title">
-          <span class="todo-name">{{ todo.title }}</span>
+          <input :checked="todo.isCompleted" type="checkbox" :aria-label="todo.value" :disabled="busy" @change="updateTodo(todo, $event)">
+          <span class="todo-name">{{ todo.value }}</span>
         </div>
         <button
           class="delete-button"
           type="button"
-          :aria-label="'删除' + todo.title"
-          @click="removeTodo(todo.id)"
+          :aria-label="'删除' + todo.value"
+          :disabled="busy" @click="removeTodo(todo.id)"
         >删除</button>
       </li>
     </ul>
-    <p v-else class="summary">暂无待办事项。</p>
+    <p v-else-if="!busy &amp;&amp;!errorMessage" class="summary">暂无待办事项。</p>
   </main>
 </template>
 
