@@ -110,7 +110,7 @@ function removeTodo(id) {
 <template>
   <main class="todo-app">
     <header class="app-header">
-      <h1>Jack的待办</h1>
+      <h1>我的待办</h1>
       <p class="summary" aria-live="polite">还有 {{ remaining }} 项未完成</p>
     </header>
 
